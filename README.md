@@ -144,6 +144,7 @@ MIT License - 詳見 [LICENSE](LICENSE)
 ## 🤝 Contributing
 
 歡迎提交 Issue 和 Pull Request！
+覺得還不錯的話，請給個 Star ⭐️ 支持我們。
 
 ---
 
