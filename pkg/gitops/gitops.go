@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/user/battergit/pkg/logger"
 )
 
 // 儲存 GitHub token 供推送使用
@@ -28,12 +30,14 @@ func GetGitHubToken() string {
 func ensureSafeDirectory(path string) {
 	// 將路徑加入 safe.directory
 	cmd := exec.Command("git", "config", "--global", "--add", "safe.directory", path)
+	hideWindow(cmd)
 	cmd.Run() // 忽略錯誤
 	
 	// 也加入斜線版本
 	slashPath := strings.ReplaceAll(path, "\\", "/")
 	if slashPath != path {
 		cmd2 := exec.Command("git", "config", "--global", "--add", "safe.directory", slashPath)
+		hideWindow(cmd2)
 		cmd2.Run()
 	}
 }
@@ -80,6 +84,212 @@ func setRepoCache(path string, hasRemote bool, remoteURL string) {
 	repoCacheMutex.Unlock()
 }
 
+// filterSensitiveInfo 過濾敏感資訊（如 Token）
+func filterSensitiveInfo(text string) string {
+	// 過濾 GitHub Token (ghp_xxx, gho_xxx, github_pat_xxx)
+	// ghp_ 開頭的 token
+	if idx := strings.Index(text, "ghp_"); idx != -1 {
+		text = filterTokenAt(text, idx, 4)
+	}
+	// gho_ 開頭的 token
+	if idx := strings.Index(text, "gho_"); idx != -1 {
+		text = filterTokenAt(text, idx, 4)
+	}
+	// github_pat_ 開頭的 token
+	if idx := strings.Index(text, "github_pat_"); idx != -1 {
+		text = filterTokenAt(text, idx, 11)
+	}
+	
+	// 過濾 URL 中的 token (https://xxx@github.com)
+	if strings.Contains(text, "@github.com") {
+		// 找到 https:// 和 @github.com 之間的內容並替換
+		start := strings.Index(text, "https://")
+		if start != -1 {
+			end := strings.Index(text[start:], "@github.com")
+			if end != -1 {
+				prefix := text[:start+8] // "https://"
+				suffix := text[start+end:]
+				text = prefix + "***" + suffix
+			}
+		}
+	}
+	
+	return text
+}
+
+// filterTokenAt 從指定位置過濾 token
+func filterTokenAt(text string, startIdx int, prefixLen int) string {
+	// 找到 token 的結尾（空格、@、換行等）
+	endIdx := startIdx + prefixLen
+	for endIdx < len(text) {
+		ch := text[endIdx]
+		if ch == ' ' || ch == '@' || ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' {
+			break
+		}
+		endIdx++
+	}
+	// 替換 token
+	return text[:startIdx] + "***TOKEN***" + text[endIdx:]
+}
+
+// parseGitError 解析 Git 錯誤訊息，翻譯成友善的中文
+func parseGitError(errMsg string) string {
+	// 先過濾敏感資訊
+	errMsg = filterSensitiveInfo(strings.TrimSpace(errMsg))
+	
+	// ===== 認證相關 =====
+	if strings.Contains(errMsg, "Authentication failed") || strings.Contains(errMsg, "403") {
+		return "認證失敗！\n\n可能原因：\n• Token 已過期或無效\n• Token 沒有 repo 權限\n\n請到「GitHub 連結」頁面重新設定 Token"
+	}
+	if strings.Contains(errMsg, "Permission denied") {
+		return "權限被拒絕！\n\n請確認 Token 有正確的權限"
+	}
+	if strings.Contains(errMsg, "could not read Username") || strings.Contains(errMsg, "terminal prompts disabled") {
+		return "需要認證！\n\n請到「GitHub 連結」頁面設定 Token"
+	}
+	if strings.Contains(errMsg, "Invalid username or password") {
+		return "帳號或密碼錯誤！\n\n如果使用 Token，請確認 Token 是否正確"
+	}
+	if strings.Contains(errMsg, "support for password authentication was removed") {
+		return "GitHub 已停用密碼驗證！\n\n請改用 Personal Access Token\n到「GitHub 連結」頁面設定"
+	}
+	
+	// ===== 網路相關 =====
+	if strings.Contains(errMsg, "Could not resolve host") {
+		return "無法連線到 GitHub！\n\n請檢查網路連線"
+	}
+	if strings.Contains(errMsg, "Connection refused") {
+		return "連線被拒絕！\n\n請檢查網路連線或防火牆設定"
+	}
+	if strings.Contains(errMsg, "Connection timed out") || strings.Contains(errMsg, "timed out") {
+		return "連線逾時！\n\n網路可能不穩定，請稍後再試"
+	}
+	if strings.Contains(errMsg, "unable to access") {
+		return "無法存取遠端！\n\n請檢查網路連線或 Repository 網址"
+	}
+	if strings.Contains(errMsg, "SSL certificate problem") {
+		return "SSL 憑證錯誤！\n\n網路環境可能有問題"
+	}
+	
+	// ===== 推送/拉取衝突 =====
+	if strings.Contains(errMsg, "CONFLICT") || strings.Contains(errMsg, "Merge conflict") {
+		return "發生合併衝突！\n\n你的變更與遠端的變更衝突\n請手動編輯衝突的檔案後再提交"
+	}
+	if strings.Contains(errMsg, "non-fast-forward") {
+		return "推送被拒絕！\n\n遠端有新的變更\n請先 Pull 取得最新版本再推送"
+	}
+	if strings.Contains(errMsg, "rejected") && strings.Contains(errMsg, "push") {
+		return "推送被拒絕！\n\n可能原因：\n• 遠端有新的變更，請先 Pull\n• 分支受保護，無法直接推送"
+	}
+	if strings.Contains(errMsg, "You have divergent branches") {
+		return "分支已分歧！\n\n本地和遠端的歷史不同\n請先 Pull 並解決衝突"
+	}
+	if strings.Contains(errMsg, "Need to specify how to reconcile") {
+		return "需要指定合併策略！\n\n請先設定 Git 的 pull 策略"
+	}
+	
+	// ===== 分支相關 =====
+	if strings.Contains(errMsg, "does not have a commit checked out") {
+		return "分支錯誤！\n\n請先切換到正確的分支"
+	}
+	if strings.Contains(errMsg, "refusing to merge unrelated histories") {
+		return "歷史紀錄不相關！\n\n本地和遠端的歷史完全不同\n這通常發生在新建立的倉庫"
+	}
+	if strings.Contains(errMsg, "already exists") && strings.Contains(errMsg, "branch") {
+		return "分支已存在！\n\n請使用不同的名稱"
+	}
+	if strings.Contains(errMsg, "not a valid branch name") {
+		return "分支名稱無效！\n\n請使用英文、數字、連字號(-)"
+	}
+	if strings.Contains(errMsg, "Cannot delete branch") {
+		return "無法刪除分支！\n\n可能是目前所在的分支或有未合併的變更"
+	}
+	if strings.Contains(errMsg, "checked out at") {
+		return "無法操作！\n\n此分支目前正在使用中"
+	}
+	
+	// ===== 遠端相關 =====
+	if strings.Contains(errMsg, "remote origin already exists") {
+		return "遠端 origin 已存在！\n\n如需更換，請到「GitHub 連結」頁面更新"
+	}
+	if strings.Contains(errMsg, "does not appear to be a git repository") {
+		return "遠端網址無效！\n\n請確認 Repository 網址是否正確"
+	}
+	if strings.Contains(errMsg, "Repository not found") {
+		return "找不到 Repository！\n\n可能原因：\n• 網址錯誤\n• Repository 已刪除\n• 沒有存取權限"
+	}
+	if strings.Contains(errMsg, "remote: Repository not found") {
+		return "遠端找不到此倉庫！\n\n請確認：\n• Repository 名稱是否正確\n• Token 是否有權限存取"
+	}
+	
+	// ===== 檔案相關 =====
+	if strings.Contains(errMsg, "nothing to commit") {
+		return "沒有需要提交的變更"
+	}
+	if strings.Contains(errMsg, "file too large") || strings.Contains(errMsg, "exceeds") {
+		return "檔案太大！\n\nGitHub 限制單一檔案不能超過 100MB\n請使用 Git LFS 或移除大檔案"
+	}
+	if strings.Contains(errMsg, "pathspec") && strings.Contains(errMsg, "did not match") {
+		return "找不到指定的檔案或路徑！"
+	}
+	if strings.Contains(errMsg, "would be overwritten") {
+		return "本地變更會被覆蓋！\n\n請先提交或暫存(stash)你的變更"
+	}
+	if strings.Contains(errMsg, "untracked working tree files would be overwritten") {
+		return "未追蹤的檔案會被覆蓋！\n\n請先刪除或移動這些檔案"
+	}
+	
+	// ===== 設定相關 =====
+	if strings.Contains(errMsg, "please tell me who you are") || strings.Contains(errMsg, "user.name") {
+		return "Git 使用者未設定！\n\n請到「Git 設定」頁面設定使用者名稱和 Email"
+	}
+	if strings.Contains(errMsg, "bad config") {
+		return "Git 設定檔錯誤！\n\n請檢查 .git/config 檔案"
+	}
+	
+	// ===== 鎖定相關 =====
+	if strings.Contains(errMsg, "index.lock") || strings.Contains(errMsg, "Unable to create") {
+		return "Git 被鎖定！\n\n可能有其他 Git 操作正在進行\n如確定沒有，可刪除 .git/index.lock 檔案"
+	}
+	if strings.Contains(errMsg, "Another git process seems to be running") {
+		return "另一個 Git 程序正在執行！\n\n請等待完成或關閉其他 Git 工具"
+	}
+	
+	// ===== 空間相關 =====
+	if strings.Contains(errMsg, "No space left") || strings.Contains(errMsg, "disk full") {
+		return "磁碟空間不足！\n\n請清理磁碟空間後再試"
+	}
+	if strings.Contains(errMsg, "quota exceeded") {
+		return "超出配額！\n\n可能是 GitHub 儲存空間已滿"
+	}
+	
+	// ===== Submodule 相關 =====
+	if strings.Contains(errMsg, "submodule") {
+		return "子模組(Submodule)錯誤！\n\n請檢查子模組設定"
+	}
+	
+	// ===== 其他常見錯誤 =====
+	if strings.Contains(errMsg, "fatal:") {
+		// 提取 fatal: 後面的訊息
+		parts := strings.SplitN(errMsg, "fatal:", 2)
+		if len(parts) > 1 {
+			return "錯誤: " + strings.TrimSpace(parts[1])
+		}
+	}
+	if strings.Contains(errMsg, "error:") {
+		parts := strings.SplitN(errMsg, "error:", 2)
+		if len(parts) > 1 {
+			return "錯誤: " + strings.TrimSpace(parts[1])
+		}
+	}
+	
+	// 如果沒有匹配，返回原始訊息（截取前 300 字元）
+	if len(errMsg) > 300 {
+		errMsg = errMsg[:300] + "..."
+	}
+	return errMsg
+}
+
 // RepoStatus 代表 Git repository 的狀態
 type RepoStatus struct {
 	Branch       string
@@ -108,6 +318,7 @@ func IsGitRepo(path string) bool {
 func Init(path string) error {
 	ensureSafeDirectory(path)
 	cmd := exec.Command("git", "init")
+	hideWindow(cmd)
 	cmd.Dir = path
 	InvalidateRepoCache(path)
 	return cmd.Run()
@@ -120,6 +331,7 @@ func HasRemote(path string) bool {
 	}
 	
 	cmd := exec.Command("git", "remote", "get-url", "origin")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	hasRemote := err == nil
@@ -138,6 +350,7 @@ func GetRemoteURL(path string) string {
 	}
 	
 	cmd := exec.Command("git", "remote", "get-url", "origin")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -159,6 +372,7 @@ func AddRemote(path, url string) error {
 		RemoveRemote(path)
 	}
 	cmd := exec.Command("git", "remote", "add", "origin", url)
+	hideWindow(cmd)
 	cmd.Dir = path
 	InvalidateRepoCache(path)
 	
@@ -186,6 +400,7 @@ func AddRemoteWithToken(path, url, token string) error {
 	authURL := embedTokenInURL(url, token)
 	
 	cmd := exec.Command("git", "remote", "add", "origin", authURL)
+	hideWindow(cmd)
 	cmd.Dir = path
 	InvalidateRepoCache(path)
 	
@@ -218,6 +433,7 @@ func RemoveRemote(path string) error {
 		return nil // 沒有遠端就不用移除
 	}
 	cmd := exec.Command("git", "remote", "remove", "origin")
+	hideWindow(cmd)
 	cmd.Dir = path
 	InvalidateRepoCache(path)
 	return cmd.Run()
@@ -228,6 +444,7 @@ func SetRemote(path, url string) error {
 	if HasRemote(path) {
 		// 使用 set-url 更新
 		cmd := exec.Command("git", "remote", "set-url", "origin", url)
+		hideWindow(cmd)
 		cmd.Dir = path
 		InvalidateRepoCache(path)
 		return cmd.Run()
@@ -279,6 +496,7 @@ func GetStatusQuick(path string) RepoStatus {
 
 	// 檢查是否有變更
 	statusCmd := exec.Command("git", "status", "--porcelain")
+	hideWindow(statusCmd)
 	statusCmd.Dir = path
 	output, err := statusCmd.Output()
 	if err == nil {
@@ -292,6 +510,7 @@ func GetStatusQuick(path string) RepoStatus {
 	// 只用本地快取的 ahead/behind（不 fetch）
 	if HasRemote(path) {
 		revCmd := exec.Command("git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+		hideWindow(revCmd)
 		revCmd.Dir = path
 		revOutput, err := revCmd.Output()
 		if err == nil {
@@ -314,11 +533,13 @@ func GetStatus(path string) RepoStatus {
 	if HasRemote(path) {
 		// 先 fetch
 		fetchCmd := exec.Command("git", "fetch", "--quiet")
+		hideWindow(fetchCmd)
 		fetchCmd.Dir = path
 		fetchCmd.Run() // 忽略錯誤
 
 		// 重新取得 ahead/behind
 		revCmd := exec.Command("git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+		hideWindow(revCmd)
 		revCmd.Dir = path
 		revOutput, err := revCmd.Output()
 		if err == nil {
@@ -336,6 +557,7 @@ func GetStatus(path string) RepoStatus {
 // getCurrentBranch 取得目前分支名稱
 func getCurrentBranch(path string) string {
 	cmd := exec.Command("git", "branch", "--show-current")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -350,11 +572,14 @@ func getCurrentBranch(path string) string {
 
 // CommitAndPush 執行 add all、commit 和 push
 func CommitAndPush(path, message string) error {
+	logger.Infof("CommitAndPush 開始 [%s] 訊息: %s", path, message)
+	
 	// Stage all changes
 	addCmd := exec.Command("git", "add", "-A")
 	addCmd.Dir = path
 	if output, err := addCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("stage 失敗: %s", string(output))
+		logger.Errorf("Stage 失敗 [%s]: %s", path, filterSensitiveInfo(string(output)))
+		return fmt.Errorf("暫存失敗: %s", parseGitError(string(output)))
 	}
 
 	// Commit
@@ -365,52 +590,70 @@ func CommitAndPush(path, message string) error {
 		if strings.Contains(string(output), "nothing to commit") {
 			return fmt.Errorf("沒有需要提交的變更")
 		}
-		return fmt.Errorf("commit 失敗: %s", string(output))
+		logger.Errorf("Commit 失敗 [%s]: %s", path, filterSensitiveInfo(string(output)))
+		return fmt.Errorf("提交失敗: %s", parseGitError(string(output)))
 	}
 
 	// Push
 	branch := getCurrentBranch(path)
 	pushCmd := exec.Command("git", "push", "-u", "origin", branch)
+	hideWindow(pushCmd)
 	pushCmd.Dir = path
 	if output, err := pushCmd.CombinedOutput(); err != nil {
 		errMsg := string(output)
-		if strings.Contains(errMsg, "Authentication") || strings.Contains(errMsg, "403") || strings.Contains(errMsg, "fatal") {
-			return fmt.Errorf("認證失敗，請確認 Token 權限或重新連結 GitHub\n\n%s", errMsg)
-		}
-		return fmt.Errorf("push 失敗: %s", errMsg)
+		logger.Errorf("Push 失敗 [%s]: %s", path, filterSensitiveInfo(errMsg))
+		return fmt.Errorf("%s", parseGitError(errMsg))
 	}
+	
+	logger.Infof("CommitAndPush 成功 [%s]", path)
 	return nil
 }
 
 // CommitAll 執行 add all 和 commit（不 push）
 func CommitAll(path, message string) error {
+	logger.Infof("CommitAll 開始 [%s] 訊息: %s", path, message)
+	
 	// Stage all changes
 	addCmd := exec.Command("git", "add", "-A")
+	hideWindow(addCmd)
 	addCmd.Dir = path
-	if err := addCmd.Run(); err != nil {
-		return err
+	if output, err := addCmd.CombinedOutput(); err != nil {
+		logger.Errorf("Stage 失敗 [%s]: %s", path, filterSensitiveInfo(string(output)))
+		return fmt.Errorf("暫存失敗: %s", parseGitError(string(output)))
 	}
 
 	// Commit
 	commitCmd := exec.Command("git", "commit", "-m", message)
+	hideWindow(commitCmd)
 	commitCmd.Dir = path
-	return commitCmd.Run()
+	if output, err := commitCmd.CombinedOutput(); err != nil {
+		logger.Errorf("Commit 失敗 [%s]: %s", path, filterSensitiveInfo(string(output)))
+		return fmt.Errorf("提交失敗: %s", parseGitError(string(output)))
+	}
+	
+	logger.Infof("CommitAll 成功 [%s]", path)
+	return nil
 }
 
 // Pull 從遠端拉取變更
 func Pull(path string) error {
+	logger.Infof("Pull 開始 [%s]", path)
 	cmd := exec.Command("git", "pull", "--rebase")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("pull 失敗: %s", string(output))
+		logger.Errorf("Pull 失敗 [%s]: %s", path, filterSensitiveInfo(string(output)))
+		return fmt.Errorf("拉取失敗: %s", parseGitError(string(output)))
 	}
+	logger.Infof("Pull 成功 [%s]", path)
 	return nil
 }
 
 // Fetch 從遠端取得最新資訊
 func Fetch(path string) error {
 	cmd := exec.Command("git", "fetch", "--all")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -423,17 +666,42 @@ func Fetch(path string) error {
 func Push(path string) error {
 	branch := getCurrentBranch(path)
 	cmd := exec.Command("git", "push", "-u", "origin", branch)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("push 失敗: %s", string(output))
+		filteredOutput := filterSensitiveInfo(string(output))
+		logger.Errorf("Push 失敗 [%s]: %s", path, filteredOutput)
+		return fmt.Errorf("%s", parseGitError(string(output)))
 	}
+	logger.Infof("Push 成功 [%s] -> %s", path, branch)
+	return nil
+}
+
+// ForcePush 強制推送到遠端（覆蓋遠端歷史）
+func ForcePush(path string) error {
+	branch := getCurrentBranch(path)
+	logger.Infof("強制推送開始 [%s] -> %s (--force-with-lease)", path, branch)
+	
+	// 使用 --force-with-lease 比 --force 更安全
+	// 如果遠端有你沒有的 commit，會拒絕推送
+	cmd := exec.Command("git", "push", "--force-with-lease", "-u", "origin", branch)
+	hideWindow(cmd)
+	cmd.Dir = path
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		filteredOutput := filterSensitiveInfo(string(output))
+		logger.Errorf("強制推送失敗 [%s]: %s", path, filteredOutput)
+		return fmt.Errorf("%s", parseGitError(string(output)))
+	}
+	logger.Infof("強制推送成功 [%s] -> %s", path, branch)
 	return nil
 }
 
 // Clone 複製遠端 repository
 func Clone(url, destPath string) error {
 	cmd := exec.Command("git", "clone", url, destPath)
+	hideWindow(cmd)
 	return cmd.Run()
 }
 
@@ -447,6 +715,7 @@ func GetCurrentBranch(path string) string {
 // ListBranches 列出所有本地分支
 func ListBranches(path string) []string {
 	cmd := exec.Command("git", "branch", "--format=%(refname:short)")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -467,6 +736,7 @@ func ListBranches(path string) []string {
 // CreateBranch 建立新分支
 func CreateBranch(path, name string) error {
 	cmd := exec.Command("git", "branch", name)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -478,6 +748,7 @@ func CreateBranch(path, name string) error {
 // SwitchBranch 切換分支
 func SwitchBranch(path, name string) error {
 	cmd := exec.Command("git", "checkout", name)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -489,11 +760,13 @@ func SwitchBranch(path, name string) error {
 // DeleteBranch 刪除分支
 func DeleteBranch(path, name string) error {
 	cmd := exec.Command("git", "branch", "-d", name)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		// 如果普通刪除失敗，嘗試強制刪除
 		cmd2 := exec.Command("git", "branch", "-D", name)
+		hideWindow(cmd2)
 		cmd2.Dir = path
 		output2, err2 := cmd2.CombinedOutput()
 		if err2 != nil {
@@ -507,6 +780,7 @@ func DeleteBranch(path, name string) error {
 // MergeBranch 合併分支到目前分支
 func MergeBranch(path, name string) error {
 	cmd := exec.Command("git", "merge", name, "--no-edit")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -518,6 +792,7 @@ func MergeBranch(path, name string) error {
 // HasMergeConflict 檢查是否有合併衝突
 func HasMergeConflict(path string) bool {
 	cmd := exec.Command("git", "diff", "--name-only", "--diff-filter=U")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, _ := cmd.Output()
 	return len(strings.TrimSpace(string(output))) > 0
@@ -538,6 +813,7 @@ type CommitInfo struct {
 func GetCommitHistory(path string, limit int) []CommitInfo {
 	format := "%H|%h|%an|%ad|%s"
 	cmd := exec.Command("git", "log", fmt.Sprintf("-%d", limit), "--date=short", fmt.Sprintf("--format=%s", format))
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -567,6 +843,7 @@ func GetCommitHistory(path string, limit int) []CommitInfo {
 // GetCommitFiles 取得某個 commit 變更的檔案
 func GetCommitFiles(path, hash string) []string {
 	cmd := exec.Command("git", "diff-tree", "--no-commit-id", "--name-only", "-r", hash)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -588,6 +865,7 @@ func GetCommitFiles(path, hash string) []string {
 func GetFileHistory(path, filePath string, limit int) []CommitInfo {
 	format := "%H|%h|%an|%ad|%s"
 	cmd := exec.Command("git", "log", fmt.Sprintf("-%d", limit), "--date=short", fmt.Sprintf("--format=%s", format), "--", filePath)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -617,6 +895,7 @@ func GetFileHistory(path, filePath string, limit int) []CommitInfo {
 // GetTrackedFiles 取得所有被追蹤的檔案
 func GetTrackedFiles(path string) []string {
 	cmd := exec.Command("git", "ls-files")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -637,6 +916,7 @@ func GetTrackedFiles(path string) []string {
 // RestoreFile 還原檔案到指定版本
 func RestoreFile(path, filePath, hash string) error {
 	cmd := exec.Command("git", "checkout", hash, "--", filePath)
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -648,6 +928,7 @@ func RestoreFile(path, filePath, hash string) error {
 // RevertCommit 還原到指定 commit（建立新的 revert commit）
 func RevertCommit(path, hash string) error {
 	cmd := exec.Command("git", "revert", hash, "--no-edit")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -666,6 +947,7 @@ type FileChange struct {
 // GetChangedFilesDetailed 取得詳細的檔案變更列表
 func GetChangedFilesDetailed(path string) ([]FileChange, error) {
 	cmd := exec.Command("git", "status", "--porcelain", "-uall")
+	hideWindow(cmd)
 	cmd.Dir = path
 	output, err := cmd.Output()
 	if err != nil {
@@ -739,6 +1021,7 @@ func GetFileDiff(repoPath, filePath string, staged bool) (string, error) {
 	} else {
 		cmd = exec.Command("git", "diff", "--", filePath)
 	}
+	hideWindow(cmd)
 	cmd.Dir = repoPath
 	output, err := cmd.Output()
 	if err != nil {
@@ -760,6 +1043,7 @@ func GetFileDiff(repoPath, filePath string, staged bool) (string, error) {
 // StageFile 暫存單一檔案
 func StageFile(repoPath, filePath string) error {
 	cmd := exec.Command("git", "add", "--", filePath)
+	hideWindow(cmd)
 	cmd.Dir = repoPath
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -771,6 +1055,7 @@ func StageFile(repoPath, filePath string) error {
 // UnstageFile 取消暫存單一檔案
 func UnstageFile(repoPath, filePath string) error {
 	cmd := exec.Command("git", "reset", "HEAD", "--", filePath)
+	hideWindow(cmd)
 	cmd.Dir = repoPath
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -782,6 +1067,7 @@ func UnstageFile(repoPath, filePath string) error {
 // DiscardFileChanges 捨棄檔案變更
 func DiscardFileChanges(repoPath, filePath string) error {
 	cmd := exec.Command("git", "checkout", "--", filePath)
+	hideWindow(cmd)
 	cmd.Dir = repoPath
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -793,6 +1079,7 @@ func DiscardFileChanges(repoPath, filePath string) error {
 // StageAll 暫存所有檔案
 func StageAll(repoPath string) error {
 	cmd := exec.Command("git", "add", "-A")
+	hideWindow(cmd)
 	cmd.Dir = repoPath
 	output, err := cmd.CombinedOutput()
 	if err != nil {

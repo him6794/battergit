@@ -151,6 +151,42 @@ func (a *App) showPush() {
 		commitOnlyBtn.Disable()
 	}
 
+	// 強制推送按鈕
+	forcePushBtn := widget.NewButton("強制推送", func() {
+		// 第一次確認
+		dialog.ShowConfirm("危險操作",
+			"強制推送會覆蓋遠端的歷史紀錄！\n\n這可能會導致其他人的工作遺失。\n\n確定要繼續嗎？",
+			func(firstConfirm bool) {
+				if !firstConfirm {
+					return
+				}
+				// 第二次確認
+				dialog.ShowConfirm("再次確認",
+					"你真的確定要強制推送嗎？\n\n此操作無法復原！",
+					func(secondConfirm bool) {
+						if !secondConfirm {
+							return
+						}
+						// 執行強制推送
+						progress := dialog.NewCustomWithoutButtons("強制推送中...",
+							widget.NewProgressBarInfinite(), a.mainWindow)
+						progress.Show()
+
+						err := gitops.ForcePush(currentProjectPath)
+						progress.Hide()
+
+						if err != nil {
+							dialog.ShowError(err, a.mainWindow)
+							return
+						}
+
+						dialog.ShowInformation("成功", "強制推送完成", a.mainWindow)
+						a.showPush()
+					}, a.mainWindow)
+			}, a.mainWindow)
+	})
+	forcePushBtn.Importance = widget.DangerImportance
+
 	// 重新整理
 	refreshBtn := widget.NewButton("重新整理", func() {
 		a.showPush()
@@ -171,7 +207,9 @@ func (a *App) showPush() {
 		messageEntry,
 		quickMessages,
 		widget.NewSeparator(),
-		container.NewHBox(pushBtn, a.helpButton("push"), commitOnlyBtn, a.helpButton("commit"), refreshBtn),
+		container.NewHBox(pushBtn, a.helpButton("push"), commitOnlyBtn, refreshBtn),
+		widget.NewSeparator(),
+		container.NewHBox(forcePushBtn, widget.NewLabel("(危險：會覆蓋遠端歷史)")),
 	)
 
 	a.setContent(container.NewScroll(container.NewPadded(content)))

@@ -43,6 +43,7 @@ func GetGitConfig() (name string, email string) {
 func getGitConfigFromSystem() (name string, email string) {
 	// 取得 user.name
 	nameCmd := exec.Command("git", "config", "--global", "user.name")
+	hideWindow(nameCmd)
 	nameOutput, err := nameCmd.Output()
 	if err == nil {
 		name = strings.TrimSpace(string(nameOutput))
@@ -50,6 +51,7 @@ func getGitConfigFromSystem() (name string, email string) {
 
 	// 取得 user.email
 	emailCmd := exec.Command("git", "config", "--global", "user.email")
+	hideWindow(emailCmd)
 	emailOutput, err := emailCmd.Output()
 	if err == nil {
 		email = strings.TrimSpace(string(emailOutput))
@@ -70,6 +72,7 @@ func SetGitConfig(name, email string) error {
 	// 設定 user.name
 	if name != "" {
 		nameCmd := exec.Command("git", "config", "--global", "user.name", name)
+		hideWindow(nameCmd)
 		if err := nameCmd.Run(); err != nil {
 			return err
 		}
@@ -78,6 +81,7 @@ func SetGitConfig(name, email string) error {
 	// 設定 user.email
 	if email != "" {
 		emailCmd := exec.Command("git", "config", "--global", "user.email", email)
+		hideWindow(emailCmd)
 		if err := emailCmd.Run(); err != nil {
 			return err
 		}
@@ -92,6 +96,7 @@ func SetGitConfig(name, email string) error {
 // IsGitInstalled 檢查系統是否已安裝 Git
 func IsGitInstalled() bool {
 	cmd := exec.Command("git", "--version")
+	hideWindow(cmd)
 	err := cmd.Run()
 	return err == nil
 }

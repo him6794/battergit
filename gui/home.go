@@ -23,8 +23,21 @@ func (a *App) showHome() {
 
 	subtitle := widget.NewLabel("Git 視覺化管理工具")
 
-	// 目前狀態檢查
-	statusCard := a.createStatusCard()
+	// 狀態區塊（先顯示載入中）
+	statusTitle := widget.NewLabelWithStyle("狀態", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	gitConfigLabel := widget.NewLabel("Git: 讀取中...")
+	repoLabel := widget.NewLabel("專案: 讀取中...")
+	remoteLabel := widget.NewLabel("遠端: 讀取中...")
+	changesLabel := widget.NewLabel("變更: 讀取中...")
+
+	statusBox := container.NewVBox(
+		statusTitle,
+		gitConfigLabel,
+		repoLabel,
+		remoteLabel,
+		changesLabel,
+	)
+	statusCard := container.NewPadded(statusBox)
 
 	// 功能卡片
 	cards := container.NewGridWithColumns(2,
@@ -34,8 +47,10 @@ func (a *App) showHome() {
 		a.createFeatureCard("", "推送", "Commit + Push"),
 	)
 
-	// 智能建議按鈕
-	nextStepBtn, nextStepLabel := a.createNextStepButton()
+	// 智能建議（先顯示預設）
+	nextStepLabel := widget.NewLabel("讀取中...")
+	nextStepBtn := widget.NewButton("請稍候", func() {})
+	nextStepBtn.Disable()
 
 	content := container.NewVBox(
 		container.NewCenter(title),
@@ -50,116 +65,103 @@ func (a *App) showHome() {
 	)
 
 	a.setContent(container.NewScroll(container.NewPadded(content)))
-}
 
-// createStatusCard 建立狀態卡片
-func (a *App) createStatusCard() fyne.CanvasObject {
-	titleLabel := widget.NewLabelWithStyle("狀態", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-
-	// 檢查各項狀態
-	userName, userEmail := config.GetGitConfig()
-	var gitConfigStatus string
-	if userName != "" && userEmail != "" {
-		gitConfigStatus = fmt.Sprintf("[OK] Git: %s <%s>", userName, userEmail)
-	} else {
-		gitConfigStatus = "[--] Git: 未設定"
-	}
-
-	var repoStatus string
-	if gitops.IsGitRepo(currentProjectPath) {
-		repoStatus = "[OK] 專案: 已初始化"
-	} else {
-		repoStatus = "[--] 專案: 未初始化"
-	}
-
-	var remoteStatus string
-	if gitops.IsGitRepo(currentProjectPath) && gitops.HasRemote(currentProjectPath) {
-		remoteURL := gitops.GetRemoteURL(currentProjectPath)
-		remoteStatus = fmt.Sprintf("[OK] 遠端: %s", remoteURL)
-	} else {
-		remoteStatus = "[--] 遠端: 未連結"
-	}
-
-	var changesStatus string
-	if gitops.IsGitRepo(currentProjectPath) {
-		status := gitops.GetStatusQuick(currentProjectPath)
-		if status.HasChanges {
-			changesStatus = fmt.Sprintf("[!!] 變更: %d 檔案", status.ChangedFiles)
+	// 非同步載入狀態（避免 UI 卡頓）
+	go func() {
+		// 檢查 Git 設定
+		userName, userEmail := config.GetGitConfig()
+		if userName != "" && userEmail != "" {
+			gitConfigLabel.SetText(fmt.Sprintf("[OK] Git: %s <%s>", userName, userEmail))
 		} else {
-			changesStatus = "[OK] 變更: 無"
+			gitConfigLabel.SetText("[--] Git: 未設定")
 		}
-	} else {
-		changesStatus = "[--] 變更: N/A"
-	}
 
-	statusBox := container.NewVBox(
-		titleLabel,
-		widget.NewLabel(gitConfigStatus),
-		widget.NewLabel(repoStatus),
-		widget.NewLabel(remoteStatus),
-		widget.NewLabel(changesStatus),
-	)
+		// 檢查專案狀態
+		if gitops.IsGitRepo(currentProjectPath) {
+			repoLabel.SetText("[OK] 專案: 已初始化")
+		} else {
+			repoLabel.SetText("[--] 專案: 未初始化")
+		}
 
-	return container.NewPadded(statusBox)
+		// 檢查遠端
+		if gitops.IsGitRepo(currentProjectPath) && gitops.HasRemote(currentProjectPath) {
+			remoteURL := gitops.GetRemoteURL(currentProjectPath)
+			remoteLabel.SetText(fmt.Sprintf("[OK] 遠端: %s", remoteURL))
+		} else {
+			remoteLabel.SetText("[--] 遠端: 未連結")
+		}
+
+		// 檢查變更
+		var status gitops.RepoStatus
+		if gitops.IsGitRepo(currentProjectPath) {
+			status = gitops.GetStatusQuick(currentProjectPath)
+			if status.HasChanges {
+				changesLabel.SetText(fmt.Sprintf("[!!] 變更: %d 檔案", status.ChangedFiles))
+			} else {
+				changesLabel.SetText("[OK] 變更: 無")
+			}
+		} else {
+			changesLabel.SetText("[--] 變更: N/A")
+		}
+
+		// 更新智能建議按鈕
+		a.updateNextStepButton(nextStepLabel, nextStepBtn, userName, userEmail, status)
+	}()
 }
 
-// createNextStepButton 建立智能下一步按鈕
-func (a *App) createNextStepButton() (*widget.Button, *widget.Label) {
-	// 判斷下一步
-	userName, userEmail := config.GetGitConfig()
-
+// updateNextStepButton 更新智能下一步按鈕
+func (a *App) updateNextStepButton(label *widget.Label, btn *widget.Button, userName, userEmail string, status gitops.RepoStatus) {
 	if userName == "" || userEmail == "" {
-		label := widget.NewLabel("建議: 設定 Git 使用者")
-		btn := widget.NewButton("設定 Git", func() {
-			a.showSetup()
-		})
+		label.SetText("建議: 設定 Git 使用者")
+		btn.SetText("設定 Git")
+		btn.OnTapped = func() { a.showSetup() }
 		btn.Importance = widget.HighImportance
-		return btn, label
+		btn.Enable()
+		return
 	}
 
 	if !gitops.IsGitRepo(currentProjectPath) {
-		label := widget.NewLabel("建議: 初始化專案")
-		btn := widget.NewButton("初始化", func() {
-			a.showProject()
-		})
+		label.SetText("建議: 初始化專案")
+		btn.SetText("初始化")
+		btn.OnTapped = func() { a.showProject() }
 		btn.Importance = widget.HighImportance
-		return btn, label
+		btn.Enable()
+		return
 	}
 
 	if !gitops.HasRemote(currentProjectPath) {
-		label := widget.NewLabel("建議: 連結 GitHub")
-		btn := widget.NewButton("連結 GitHub", func() {
-			a.showGitHub()
-		})
+		label.SetText("建議: 連結 GitHub")
+		btn.SetText("連結 GitHub")
+		btn.OnTapped = func() { a.showGitHub() }
 		btn.Importance = widget.HighImportance
-		return btn, label
+		btn.Enable()
+		return
 	}
 
-	status := gitops.GetStatusQuick(currentProjectPath)
 	if status.HasChanges {
-		label := widget.NewLabel("建議: 推送變更")
-		btn := widget.NewButton("推送", func() {
-			a.showPush()
-		})
+		label.SetText("建議: 推送變更")
+		btn.SetText("推送")
+		btn.OnTapped = func() { a.showPush() }
 		btn.Importance = widget.HighImportance
-		return btn, label
+		btn.Enable()
+		return
 	}
 
 	if status.Behind > 0 {
-		label := widget.NewLabel("建議: 同步遠端更新")
-		btn := widget.NewButton("Pull", func() {
-			a.showStatus()
-		})
+		label.SetText("建議: 同步遠端更新")
+		btn.SetText("Pull")
+		btn.OnTapped = func() { a.showStatus() }
 		btn.Importance = widget.HighImportance
-		return btn, label
+		btn.Enable()
+		return
 	}
 
 	// 一切就緒
-	label := widget.NewLabel("已就緒")
-	btn := widget.NewButton("查看狀態", func() {
-		a.showStatus()
-	})
-	return btn, label
+	label.SetText("已就緒")
+	btn.SetText("查看狀態")
+	btn.OnTapped = func() { a.showStatus() }
+	btn.Importance = widget.MediumImportance
+	btn.Enable()
 }
 
 // createFeatureCard 建立功能卡片

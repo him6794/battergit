@@ -1,6 +1,8 @@
 package gui
 
 import (
+	"net/url"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
@@ -8,8 +10,10 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/user/battergit/pkg/checker"
 	"github.com/user/battergit/pkg/config"
 	"github.com/user/battergit/pkg/gitops"
+	"github.com/user/battergit/pkg/logger"
 	"github.com/user/battergit/pkg/storage"
 )
 
@@ -83,10 +87,57 @@ func (a *App) Run() {
 
 	a.mainWindow.SetContent(split)
 
-	// 智能導引：根據目前狀態決定顯示哪個頁面
-	a.smartNavigate()
+	// 先顯示首頁，然後在背景檢查 Git
+	a.showHome()
+
+	// 非同步檢查 Git 是否安裝（避免視窗閃爍）
+	go func() {
+		gitStatus := checker.CheckGit()
+		if !gitStatus.Installed {
+			// 在主執行緒更新 UI
+			a.mainWindow.Canvas().Refresh(a.content)
+			a.showGitNotInstalled()
+		} else {
+			logger.Infof("Git 已安裝: %s", gitStatus.Version)
+		}
+	}()
 
 	a.mainWindow.ShowAndRun()
+}
+
+// showGitNotInstalled 顯示 Git 未安裝畫面
+func (a *App) showGitNotInstalled() {
+	title := widget.NewLabelWithStyle("Git 未安裝", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	
+	instructions := widget.NewLabel(checker.GetGitInstallInstructions())
+	instructions.Wrapping = fyne.TextWrapWord
+	
+	downloadBtn := widget.NewButton("下載 Git", func() {
+		downloadURL := checker.GetGitDownloadURL()
+		parsedURL, _ := url.Parse(downloadURL)
+		a.fyneApp.OpenURL(parsedURL)
+	})
+	downloadBtn.Importance = widget.HighImportance
+	
+	retryBtn := widget.NewButton("重新檢測", func() {
+		gitStatus := checker.CheckGit()
+		if gitStatus.Installed {
+			dialog.ShowInformation("成功", "Git 已安裝！\n"+gitStatus.Version, a.mainWindow)
+			a.smartNavigate()
+		} else {
+			dialog.ShowInformation("未偵測到", "仍未偵測到 Git，請確認已安裝並重新啟動程式", a.mainWindow)
+		}
+	})
+	
+	content := container.NewVBox(
+		title,
+		widget.NewSeparator(),
+		instructions,
+		widget.NewSeparator(),
+		container.NewHBox(downloadBtn, retryBtn),
+	)
+	
+	a.setContent(container.NewPadded(content))
 }
 
 // smartNavigate 智能導航 - 直接顯示首頁（避免啟動時卡頓）
