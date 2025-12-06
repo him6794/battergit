@@ -38,8 +38,6 @@
 | 檔案 | 說明 |
 |------|------|
 | `BatterGit.exe` | GUI 版本（無主控台視窗） |
-| `BatterGit-cli.exe` | CLI 版本（有主控台，適合除錯） |
-
 ### 從原始碼編譯
 
 ```bash
@@ -52,9 +50,6 @@ go mod tidy
 
 # 編譯 GUI 版本（無主控台）
 go build -ldflags "-H windowsgui -s -w" -o BatterGit.exe .
-
-# 或使用 build script
-powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 ## 🚀 快速開始
